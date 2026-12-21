@@ -29,6 +29,7 @@ import atexit
 import json
 import os
 import random
+import re
 import secrets
 import signal
 import socket
@@ -290,6 +291,7 @@ class Dash:
         self.pairings = {}   # req id -> {device, code, created, status, token}
         self.displays = {}       # device name -> {"fw", "ip", "seen"} from their /state polls
         self.firmware = None     # {"latest", "size", "md5", "path"} once a release is downloaded + verified
+        self.usb_wifi_tried = {}  # device -> {network: when we last shared it}
         self.usb_wifi_skip = {}  # device -> time before which we won't ask for the Wi-Fi password again
 
     # ---------- pairing ----------
@@ -593,28 +595,41 @@ def port_in_use(path):
     return bool(out)
 
 
+USB_RECHECK_SECS = 30         # how often to look at a plugged-in display that isn't on Wi-Fi
+WIFI_RETRY_SECS = 600         # don't offer the same network (and its password prompt) again sooner
+
+
+def pick_network(saved, visible, tried):
+    """The saved network to share: the first one the display can see. If its scan came back
+    empty, guess the first one not labelled 5 GHz (the board only does 2.4 GHz)."""
+    if visible:
+        return next((n for n in saved if n in visible and n not in tried), None)
+    guess = next((n for n in saved if not re.search(r"(^|[^0-9.])5\s*g(hz)?\b", n, re.I)), None)
+    return guess if guess not in tried else None
+
+
 def usb_setup_once(dash, path):
-    """Set up a display on `path`. Returns True if it should be checked again later
-    (it still needs Wi-Fi), False if it's done or isn't a Claude Dash display."""
+    """Look at the device on `path` and give a display what it's missing (Wi-Fi, pairing).
+    Returns its name, "" if it's worth asking again, or None if it didn't answer."""
     if port_in_use(path):
-        return True    # someone else is using it (e.g. flashing): try again later
+        return ""      # someone else is using it (e.g. flashing): try again later
     try:
         fd = serial_open(path)
     except OSError:
-        return True    # gone: try again later
+        return ""      # gone: try again later
     try:
         info = None
         for _ in range(3):                      # a reply can arrive garbled while the board is busy
             hello = serial_ask(fd, "DASH?", "DASH HELLO", 2.0)
             if not hello:
-                return False   # not a Claude Dash display
+                return None    # still booting, or not a Claude Dash display
             try:
                 info = json.loads(hello)
                 break
             except ValueError:
                 time.sleep(0.5)
         if info is None:
-            return True        # try again later
+            return ""          # try again later
         device = clip(ascii_only(str(info.get("device") or "display")), 32)
         setup = {}
         paired_ids = info.get("bids") if isinstance(info.get("bids"), list) else [info.get("bid")]
@@ -626,10 +641,16 @@ def usb_setup_once(dash, path):
             setup.update(token=tok, bid=dash.conf["bridge_id"], host=HOST_NAME)
         if info.get("mode") == MODE_PORTAL and time.time() > dash.usb_wifi_skip.get(device, 0):
             visible = set(info.get("ssids") or [])
-            ssid = next((n for n in preferred_networks() if n in visible), None)
+            tried = dash.usb_wifi_tried.setdefault(device, {})
+            for n in [n for n, at in tried.items() if time.time() - at > WIFI_RETRY_SECS]:
+                del tried[n]
+            ssid = pick_network(preferred_networks(), visible, tried)
             if not ssid:
-                print(f"USB: {device} needs Wi-Fi, but none of this Mac's saved networks are visible to it", flush=True)
+                if not tried:
+                    print(f"USB: {device} needs Wi-Fi, but none of this Mac's saved networks are visible to it", flush=True)
+                    dash.usb_wifi_skip[device] = time.time() + WIFI_RETRY_SECS
             else:
+                tried[ssid] = time.time()
                 notify("Claude Dash", f"Sharing Wi-Fi \"{ssid}\" with the display - approve the macOS prompt")
                 print(f"USB: sharing Wi-Fi '{ssid}' with {device} (macOS will ask to allow it)", flush=True)
                 pw = wifi_password(ssid)
@@ -644,11 +665,10 @@ def usb_setup_once(dash, path):
             print(f"USB: sent {what} to {device}: {'ok' if ok else 'no answer'}", flush=True)
             if ok and "token" in setup:
                 notify("Claude Dash", f"Paired with {device} over USB")
-            return "ssid" not in setup and info.get("mode") == MODE_PORTAL
-        return info.get("mode") == MODE_PORTAL
+        return device
     except Exception as e:  # noqa: BLE001
         print(f"USB: {path}: {e}", flush=True)
-        return True
+        return ""
     finally:
         os.close(fd)
 
@@ -678,9 +698,10 @@ def espressif_ports():
 
 def usb_loop(dash):
     """Watch for a display plugged into this Mac's USB and set it up over the cable.
-    Each port is checked once when it appears, and again every minute only while
-    that display still needs Wi-Fi."""
-    state = {}   # port -> {"at": last check, "again": re-check?}
+    A display is left alone while it's reaching us over Wi-Fi, and looked at again every
+    30 s otherwise: it can lose its network at any time while it stays plugged in. Ports
+    that don't answer a few times aren't ours and are ignored until replugged."""
+    state = {}   # port -> {"at": last check, "device": name if known, "silent": unanswered checks}
     seen = {}    # port -> when it appeared
     while True:
         ports = espressif_ports()
@@ -692,10 +713,20 @@ def usb_loop(dash):
             seen.setdefault(p, time.time())
             if time.time() - seen[p] < 5:
                 continue   # just appeared (maybe a flasher resetting the board): let it settle
-            st = state.get(p)
-            if st is None or (st["again"] and time.time() - st["at"] > 60):
-                needs_more = usb_setup_once(dash, p)
-                state[p] = {"at": time.time(), "again": needs_more}
+            st = state.setdefault(p, {"at": 0, "device": "", "silent": 0})
+            if time.time() - st["at"] < USB_RECHECK_SECS:
+                continue
+            if not st["device"] and st["silent"] >= 4:
+                continue   # some other ESP32: leave it alone
+            online = dash.displays.get(st["device"])
+            if online and time.time() - online["seen"] < 60:
+                continue   # talking to us over Wi-Fi: nothing to do
+            got = usb_setup_once(dash, p)
+            st["at"] = time.time()
+            if got:
+                st.update(device=got, silent=0)
+            elif got is None:
+                st["silent"] += 1
         time.sleep(3)
 
 

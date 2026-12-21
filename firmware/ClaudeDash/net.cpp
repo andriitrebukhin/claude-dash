@@ -263,7 +263,8 @@ static void handleImprov(const uint8_t *pkt, int total) {
     } else {
       improvError(IMPROV_ERR_CONNECT);
       improvState(IMPROV_STATE_READY);
-      if (g_ssid.length()) WiFi.begin(g_ssid.c_str(), g_pass.c_str());
+      if (WiFi.getMode() & WIFI_MODE_AP) WiFi.disconnect(false, false);   // setup hotspot is up: stay quiet
+      else if (g_ssid.length()) WiFi.begin(g_ssid.c_str(), g_pass.c_str());
     }
   } else {
     improvError(IMPROV_ERR_UNKNOWN_CMD);
@@ -374,9 +375,17 @@ static String htmlEscape(const String &s) {
   return o;
 }
 
-static void runPortal(const char *why) {
-  WiFi.mode(WIFI_AP_STA);
-  int n = WiFi.scanNetworks();
+// Scan for networks: fills g_visibleSsids (USB setup) and returns buttons for the setup page.
+// The station must be idle: while it's trying to join something, scans fail.
+static String scanForSetup() {
+  WiFi.disconnect(false, false);
+  delay(150);
+  int n = -1;
+  for (int attempt = 0; attempt < 3 && n <= 0; attempt++) {
+    if (attempt) delay(400);
+    n = WiFi.scanNetworks();
+  }
+  Serial.printf("[net] setup scan: %d networks\n", n);
   String opts;
   int shown = 0;
   JsonDocument seen;
@@ -388,9 +397,20 @@ static void runPortal(const char *why) {
     if (shown < 10) seenArr.add(s);        // strongest 10 are plenty for USB setup, keeps DASH HELLO short
     shown++;
   }
-  g_visibleSsids = "";
-  serializeJson(seen, g_visibleSsids);
+  if (n > 0) {                               // keep the last good list if this scan failed
+    g_visibleSsids = "";
+    serializeJson(seen, g_visibleSsids);
+  }
   WiFi.scanDelete();
+  return opts;
+}
+
+static void runPortal(const char *why) {
+  // Stop hunting for the saved network: that makes scans fail and drags the radio off the
+  // hotspot's channel, so phones can't stay connected to it.
+  WiFi.setAutoReconnect(false);
+  WiFi.mode(WIFI_AP_STA);
+  String opts = scanForSetup();
   WiFi.softAP(SETUP_AP_NAME);
   IPAddress apIp = WiFi.softAPIP();
 
@@ -399,16 +419,16 @@ static void runPortal(const char *why) {
   WebServer server(80);
   bool saved = false;
 
-  const String page = String(
+  const String pageHead = String(
     "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>Claude Dash setup</title>"
     "<style>body{font-family:-apple-system,sans-serif;background:#141413;color:#FAF9F5;max-width:420px;margin:auto;padding:20px}"
     "h1{font-size:22px}button,input{font-size:17px;border-radius:10px;border:0;padding:12px;width:100%;box-sizing:border-box;margin:4px 0}"
     "button{background:#30302E;color:#FAF9F5;text-align:left}input{background:#FAF9F5}.go{background:#D77757;text-align:center;margin-top:14px}"
-    "p{color:#87867F}</style><h1>Connect Claude Dash to Wi-Fi</h1><p>Pick your network (2.4 GHz) and enter its password.</p>") +
-    opts + "<form name=f method=post action=/save><input name=s placeholder='Network name' required>"
-    "<input name=p type=password placeholder='Password'><button class=go>Connect</button></form>";
+    "p{color:#87867F}</style><h1>Connect Claude Dash to Wi-Fi</h1><p>Pick your network (2.4 GHz) and enter its password.</p>");
+  const String pageForm = String("<form name=f method=post action=/save><input name=s placeholder='Network name' required>"
+    "<input name=p type=password placeholder='Password'><button class=go>Connect</button></form>");
 
-  server.on("/", HTTP_GET, [&]() { server.send(200, "text/html", page); });
+  server.on("/", HTTP_GET, [&]() { server.send(200, "text/html", pageHead + opts + pageForm); });
   server.on("/save", HTTP_POST, [&]() {
     String s = server.arg("s"), p = server.arg("p");
     s.trim();
@@ -435,6 +455,7 @@ static void runPortal(const char *why) {
   setMode(MODE_PORTAL, "SET UP WI-FI", "", sub, qr);
 
   uint32_t savedAt = 0, lastRetry = millis();
+  bool retrying = false;
   for (;;) {
     dns.processNextRequest();
     server.handleClient();
@@ -445,8 +466,20 @@ static void runPortal(const char *why) {
     // saved network came back (e.g. router rebooted)? go back to normal
     if (g_ssid.length() && !saved) {
       if (WiFi.status() == WL_CONNECTED) ESP.restart();
-      if (millis() - lastRetry > 60000) { WiFi.begin(g_ssid.c_str(), g_pass.c_str()); lastRetry = millis(); }
+      if (retrying) {
+        if (millis() - lastRetry > 12000) {      // not back yet: go quiet and refresh the list
+          retrying = false;
+          opts = scanForSetup();
+          lastRetry = millis();
+        }
+      } else if (millis() - lastRetry > 60000 && WiFi.softAPgetStationNum() == 0) {
+        WiFi.begin(g_ssid.c_str(), g_pass.c_str());   // a short look, only while nobody's on the hotspot
+        retrying = true;
+        lastRetry = millis();
+      }
     }
+    // a failed Improv attempt leaves its own screen up: show the setup screen again
+    if (g_mode != MODE_PORTAL && !g_restartSoon) setMode(MODE_PORTAL, "SET UP WI-FI", "", sub, qr);
     vTaskDelay(pdMS_TO_TICKS(5));
   }
 }
